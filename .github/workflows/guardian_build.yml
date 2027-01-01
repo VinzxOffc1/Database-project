@@ -113,6 +113,11 @@ jobs:
           set -e
           mkdir -p gradle/wrapper
 
+          # hapus local.properties Windows / path SDK lokal
+          rm -f local.properties app/local.properties || true
+          # hapus prebuilt apk kalau masih ikut
+          find . -maxdepth 2 -type f -name '*.apk' -delete || true
+
           if [ ! -f gradle/wrapper/gradle-wrapper.jar ] || [ ! -s gradle/wrapper/gradle-wrapper.jar ]; then
             curl -fsSL -o gradle/wrapper/gradle-wrapper.jar \
               "https://raw.githubusercontent.com/gradle/gradle/v8.11.1/gradle/wrapper/gradle-wrapper.jar"
@@ -133,13 +138,17 @@ jobs:
           chmod +x gradlew
           sed -i 's/\r$//' gradlew || true
 
+          echo "=== project root ==="
+          ls -la
           echo "=== gradlew head ==="
           head -8 gradlew
           echo "=== wrapper properties ==="
           cat gradle/wrapper/gradle-wrapper.properties
-          echo "=== local files ==="
-          ls -la
-          ls -la gradle/wrapper/ || true
+          echo "=== settings ==="
+          ls -la settings.gradle* build.gradle* 2>/dev/null || true
+          ls -la app/ 2>/dev/null | head -20 || true
+          test -f settings.gradle.kts -o -f settings.gradle
+          test -f gradlew
 
       - name: Build release APK
         working-directory: ${{ env.PROJECT_DIR }}
