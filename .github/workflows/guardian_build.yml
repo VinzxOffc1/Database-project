@@ -48,15 +48,37 @@ jobs:
 
       - name: Extract project
         run: |
+          set -e
           mkdir -p "$GITHUB_WORKSPACE/project"
-          unzip -q "$(find /tmp/input -maxdepth 1 -name '*.zip' -print -quit)" -d "$GITHUB_WORKSPACE/project"
-          if [ -d "$GITHUB_WORKSPACE/project/android" ]; then
-            echo "PROJECT_DIR=$GITHUB_WORKSPACE/project" >> "$GITHUB_ENV"
+          ZIP="$(find /tmp/input -maxdepth 1 -name '*.zip' -print -quit)"
+          unzip -q "$ZIP" -d "$GITHUB_WORKSPACE/project"
+
+          # Resolve PROJECT_DIR to folder that actually contains gradlew
+          # Supports:
+          #   project/gradlew
+          #   project/RAT/gradlew
+          #   project/android/gradlew (Flutter style)
+          #   project/<any>/gradlew
+          CAND=""
+          if [ -f "$GITHUB_WORKSPACE/project/gradlew" ]; then
+            CAND="$GITHUB_WORKSPACE/project"
+          elif [ -f "$GITHUB_WORKSPACE/project/RAT/gradlew" ]; then
+            CAND="$GITHUB_WORKSPACE/project/RAT"
+          elif [ -f "$GITHUB_WORKSPACE/project/android/gradlew" ]; then
+            CAND="$GITHUB_WORKSPACE/project/android"
           else
-            ROOT="$(find "$GITHUB_WORKSPACE/project" -mindepth 1 -maxdepth 1 -type d | head -1)"
-            test -n "$ROOT"
-            echo "PROJECT_DIR=$ROOT" >> "$GITHUB_ENV"
+            CAND="$(find "$GITHUB_WORKSPACE/project" -type f -name gradlew 2>/dev/null | head -1 | xargs -r dirname)"
           fi
+
+          if [ -z "$CAND" ] || [ ! -f "$CAND/gradlew" ]; then
+            echo "ERROR: gradlew not found after extract. Tree:"
+            find "$GITHUB_WORKSPACE/project" -maxdepth 3 -type f | head -80
+            exit 1
+          fi
+
+          echo "PROJECT_DIR=$CAND" >> "$GITHUB_ENV"
+          echo "Resolved PROJECT_DIR=$CAND"
+          ls -la "$CAND" | head -30
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -67,28 +89,65 @@ jobs:
       - name: Prepare Gradle wrapper
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
-          mkdir -p android/gradle/wrapper
-          if [ ! -f android/gradle/wrapper/gradle-wrapper.jar ]; then
-            curl -fsSL -o android/gradle/wrapper/gradle-wrapper.jar \
-              "https://raw.githubusercontent.com/gradle/gradle/v8.4.0/gradle/wrapper/gradle-wrapper.jar"
+          set -e
+          # Ensure wrapper dir exists
+          mkdir -p gradle/wrapper
+          # Also support nested android/ layout if present
+          if [ -d android ]; then
+            mkdir -p android/gradle/wrapper
           fi
-          chmod +x android/gradlew
+
+          # Prefer existing wrapper jar; download only if missing
+          if [ ! -f gradle/wrapper/gradle-wrapper.jar ]; then
+            curl -fsSL -o gradle/wrapper/gradle-wrapper.jar \
+              "https://raw.githubusercontent.com/gradle/gradle/v8.11.1/gradle/wrapper/gradle-wrapper.jar" \
+              || curl -fsSL -o gradle/wrapper/gradle-wrapper.jar \
+              "https://github.com/gradle/gradle/raw/v8.11.1/gradle/wrapper/gradle-wrapper.jar"
+          fi
+
+          if [ ! -f gradlew ]; then
+            echo "ERROR: gradlew missing in $(pwd)"
+            ls -la
+            exit 1
+          fi
+          chmod +x gradlew
+          # Keep properties if present; otherwise write a sane default
+          if [ ! -f gradle/wrapper/gradle-wrapper.properties ]; then
+            cat > gradle/wrapper/gradle-wrapper.properties << 'EOF'
+distributionBase=GRADLE_USER_HOME
+distributionPath=wrapper/dists
+distributionUrl=https\://services.gradle.org/distributions/gradle-8.11.1-bin.zip
+zipStoreBase=GRADLE_USER_HOME
+zipStorePath=wrapper/dists
+EOF
+          fi
+          # Sanity
+          head -5 gradlew
+          cat gradle/wrapper/gradle-wrapper.properties || true
 
       - name: Build release APK
-        working-directory: ${{ env.PROJECT_DIR }}/android
-        run: ./gradlew assembleRelease --no-daemon
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set -e
+          ./gradlew assembleRelease --no-daemon --stacktrace
 
       - name: Rename APK
         env:
           APP_NAME: ${{ inputs.app_name }}
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
+          set -e
           mkdir -p output
-          APK="$(find android/app/build/outputs/apk/release -type f -name '*.apk' | head -1)"
+          APK="$(find . -type f \( -path '*/outputs/apk/release/*.apk' -o -path '*/outputs/apk/*/release/*.apk' \) 2>/dev/null | head -1)"
+          if [ -z "$APK" ]; then
+            APK="$(find . -type f -name '*.apk' | head -1)"
+          fi
           test -n "$APK"
+          echo "Found APK: $APK"
           SAFE="$(printf '%s' "$APP_NAME" | tr -cd '[:alnum:]_.-' | cut -c1-50)"
           [ -n "$SAFE" ] || SAFE="GuardianAnak"
           cp "$APK" "output/${SAFE}.apk"
+          ls -la output/
 
       - name: Publish APK release
         env:
@@ -97,13 +156,17 @@ jobs:
           APP_NAME: ${{ inputs.app_name }}
         working-directory: ${{ env.PROJECT_DIR }}
         run: |
+          set -e
           APK="$(find output -maxdepth 1 -type f -name '*.apk' | head -1)"
           test -n "$APK"
           TAG="guardian-$JOB_ID"
           gh release create "$TAG" "$APK" \
             --repo "$GITHUB_REPOSITORY" \
             --title "Guardian Anak $APP_NAME ($JOB_ID)" \
-            --notes "Guardian Anak build $JOB_ID"
+            --notes "Guardian Anak build $JOB_ID" || {
+              # tag may already exist on retry — upload asset instead
+              gh release upload "$TAG" "$APK" --repo "$GITHUB_REPOSITORY" --clobber
+            }
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
